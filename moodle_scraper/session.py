@@ -1,98 +1,56 @@
 """
-Gestor de Sesión y Autenticación para Moodle 4.x (ITU UNCUYO).
-Implementado con httpx + hishel para gestión automática de caché RFC 9111 (ETag, 304 Not Modified).
+Gestor de Sesión y Autenticación para Moodle 4.x usando httpx.Client.
+
+Sin caché SQLite ni librerías externas de caché: el control de archivos vigentes
+lo centraliza manifest.json. No importa Logger ni PoodleUI; emite eventos en BusEventos.
 """
 
+from contextlib import contextmanager
 import functools
 import re
 import ssl
+import threading
 import time
-import uuid
-from pathlib import Path
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import httpx
-import hishel
-from hishel.httpx import CacheClient, AsyncCacheClient
 from selectolax.lexbor import LexborHTMLParser
 
 from moodle_scraper.config import ScraperConfig
-from moodle_scraper.utils import Logger
+from moodle_scraper.eventos import BusEventos, Evento
+from moodle_scraper.utils import redact_sensitive
+
+_TRANSIENT_STATUS_CODES = {502, 503, 504}
 
 
 @functools.lru_cache(maxsize=1)
 def _get_ssl_context() -> ssl.SSLContext:
-    """Crea y reutiliza el contexto SSL por defecto para evitar recargar el almacén de certificados en cada instancia."""
+    """Reutiliza el contexto SSL por defecto."""
     return ssl.create_default_context()
 
 
 class MoodleAuthError(Exception):
-    """Excepción lanzada cuando la autenticación en Moodle falla."""
+    """Excepción lanzada cuando la autenticación falla o la sesión expira."""
 
     def __init__(self, message: str, *, invalid_credentials: bool = False):
-        super().__init__(message)
+        super().__init__(redact_sensitive(message))
         self.invalid_credentials = invalid_credentials
 
 
-class _MoodleSqliteStorage(hishel.SqliteStorage):
-    """Almacenamiento SQLite RFC 9111 que excluye estrictamente endpoints de login/autenticación."""
-
-    def get_entries(self, key: str):
-        if MoodleSession.is_login_url(key):
-            return []
-        entries = super().get_entries(key)
-        return [
-            e for e in entries
-            if not MoodleSession.is_login_url(getattr(e.request, "url", ""))
-        ]
-
-    def create_entry(self, request, response, key: str, *, ttl=None, tti=None):
-        if MoodleSession.is_login_url(getattr(request, "url", "")):
-            return hishel.Entry(id=uuid.uuid4(), request=request, response=response)
-        return super().create_entry(request, response, key, ttl=ttl, tti=tti)
-
-
-class _AsyncThreadSqliteStorage(hishel.AsyncBaseStorage):
-    """Adaptador asíncrono para SqliteStorage cuando anysqlite no está instalado."""
-
-    def __init__(self, sync_storage: hishel.SqliteStorage):
-        super().__init__()
-        self._sync = sync_storage
-
-    async def create_entry(self, request, response, key, *, ttl=None, tti=None):
-        import asyncio
-        return await asyncio.to_thread(
-            self._sync.create_entry, request, response, key, ttl=ttl, tti=tti
-        )
-
-    async def get_entries(self, key):
-        import asyncio
-        return await asyncio.to_thread(self._sync.get_entries, key)
-
-    async def remove_entry(self, id):
-        import asyncio
-        return await asyncio.to_thread(self._sync.remove_entry, id)
-
-    async def update_headers(self, id, new_headers):
-        import asyncio
-        return await asyncio.to_thread(self._sync.update_headers, id, new_headers)
-
-    async def close(self):
-        import asyncio
-        await asyncio.to_thread(self._sync.close)
-
-
 class MoodleSession:
-    """Administra la sesión HTTP, autenticación y llamadas a la API de Moodle con httpx y hishel."""
+    """Administra la sesión HTTP, autenticación, rate limit y reintentos con httpx."""
 
-    def __init__(self, config: ScraperConfig):
+    def __init__(self, config: ScraperConfig, bus_eventos: Optional[BusEventos] = None):
         self.config = config
+        self.bus_eventos = bus_eventos if bus_eventos is not None else BusEventos()
         self.sesskey: Optional[str] = None
         self.is_authenticated: bool = False
         self.user_fullname: Optional[str] = None
+        self._rate_lock = threading.Lock()
+        self._last_request_at = 0.0
 
-        self._headers = {
+        headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                 "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -100,75 +58,43 @@ class MoodleSession:
             ),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-            "Connection": "keep-alive"
+            "Connection": "keep-alive",
         }
 
-        # Configurar cookies iniciales si hay session_cookie
         cookies = httpx.Cookies()
         if self.config.session_cookie:
-            parsed_base = urlparse(self.config.base_url)
-            hostname = parsed_base.hostname or ""
-            cookies.set("MoodleSession", self.config.session_cookie, domain=hostname, path="/")
+            self._set_scoped_cookie(cookies, self.config.session_cookie)
 
-        # Configuración de almacenamiento SQLite para RFC 9111
-        cache_dir = Path(".cache")
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        # Eliminar caché antigua sin RFC si existiera para evitar tokens CSRF o sesiones cacheadas
-        legacy_cache = cache_dir / "moodle_cache.sqlite"
-        if legacy_cache.exists():
-            try:
-                legacy_cache.unlink()
-            except OSError:
-                pass
-
-        cache_db_path = str(cache_dir / "moodle_cache_rfc.sqlite")
-        self._sync_storage = _MoodleSqliteStorage(database_path=cache_db_path)
-        self._cache_db_path = cache_db_path
-        self._timeout = httpx.Timeout(float(config.timeout), connect=10.0)
-        self._async_client: Optional[AsyncCacheClient] = None
-
-        # Cliente sincronizado con Hishel en modo estricto RFC 9111 (rfc=True)
-        self.client = CacheClient(
-            storage=self._sync_storage,
-            rfc=True,
-            headers=self._headers,
+        self.client = httpx.Client(
+            headers=headers,
             cookies=cookies,
-            timeout=self._timeout,
+            timeout=httpx.Timeout(float(config.timeout), connect=10.0),
             follow_redirects=True,
             verify=_get_ssl_context(),
         )
 
-        # Alias session para compatibilidad con código existente
-        self.session = self.client
+    def _log(self, nivel: str, mensaje: str) -> None:
+        self.bus_eventos.publicar(
+            Evento("log", {"nivel": nivel, "mensaje": redact_sensitive(mensaje)})
+        )
 
-        def _prepare_request(req):
-            method = getattr(req, "method", "GET")
-            url = getattr(req, "url", str(req))
-            return self.client.build_request(method, url)
+    def _set_scoped_cookie(self, cookies: httpx.Cookies, value: str) -> None:
+        hostname = urlparse(self.config.base_url).hostname or ""
+        cookies.set("MoodleSession", value, domain=hostname, path="/")
 
-        self.client.prepare_request = _prepare_request
-
-    @property
-    def async_client(self) -> AsyncCacheClient:
-        """Inicializa perezosamente el cliente asíncrono cuando se requiere."""
-        if self._async_client is None:
-            try:
-                async_storage = hishel.AsyncSqliteStorage(database_path=self._cache_db_path)
-            except (ImportError, Exception):
-                async_storage = _AsyncThreadSqliteStorage(self._sync_storage)
-            self._async_client = AsyncCacheClient(
-                storage=async_storage,
-                rfc=True,
-                headers=self._headers,
-                cookies=self.client.cookies,
-                timeout=self._timeout,
-                follow_redirects=True,
-                verify=_get_ssl_context(),
-            )
-        return self._async_client
+    def _wait_rate_limit(self) -> None:
+        delay = self.config.request_delay
+        if delay <= 0:
+            return
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = delay - (now - self._last_request_at)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request_at = time.monotonic()
 
     def close(self) -> None:
-        """Cierra los clientes HTTP."""
+        """Cierra el cliente HTTP."""
         try:
             self.client.close()
         except Exception:
@@ -182,7 +108,7 @@ class MoodleSession:
 
     @staticmethod
     def is_invalid_credentials_error(error: BaseException) -> bool:
-        """Indica si un error de autenticación se debe a credenciales inválidas o rechazadas."""
+        """Indica si un error de autenticación se debe a credenciales rechazadas."""
         if getattr(error, "invalid_credentials", False):
             return True
         msg = str(error).lower()
@@ -214,10 +140,10 @@ class MoodleSession:
     def extract_logintoken(self) -> Tuple[str, str]:
         """Obtiene el token CSRF (logintoken) y anchor desde login/index.php."""
         login_url = self._resolve_url("login/index.php")
-        Logger.info(f"Obteniendo página de login y token CSRF: {login_url}")
+        self._log("info", f"Obteniendo página de login: {login_url}")
 
         try:
-            resp = self.client.get(login_url)
+            resp = self._request_with_retry("GET", login_url)
             resp.raise_for_status()
         except Exception as e:
             raise MoodleAuthError(f"No se pudo conectar a la página de login de Moodle: {e}")
@@ -235,27 +161,25 @@ class MoodleSession:
                 logintoken = match.group(1)
 
         if not logintoken:
-            Logger.warn("No se encontró 'logintoken' en el formulario de login. Continuando sin él.")
+            self._log("warn", "No se encontró 'logintoken' en el formulario de login. Continuando sin él.")
 
         return logintoken, anchor
 
     def login(self, username: Optional[str] = None, password: Optional[str] = None) -> bool:
-        """Realiza la autenticación en Moodle 4.x con soporte de credenciales o cookie."""
+        """Autentica en Moodle 4.x mediante credenciales o cookie MoodleSession."""
         self.is_authenticated = False
         self.sesskey = None
         self.user_fullname = None
 
         if self.config.session_cookie and not username and not password:
-            parsed_base = urlparse(self.config.base_url)
-            hostname = parsed_base.hostname or ""
-            self.client.cookies.set("MoodleSession", self.config.session_cookie, domain=hostname, path="/")
-            Logger.info("Validando autenticación con cookie MoodleSession...")
+            self._set_scoped_cookie(self.client.cookies, self.config.session_cookie)
+            self._log("info", "Validando sesión mediante cookie MoodleSession...")
             try:
                 resp = self.get("my/")
             except Exception as e:
                 raise MoodleAuthError(f"Error de red validando cookie de sesión: {e}")
 
-            if "login/index.php" in str(resp.url):
+            if self.is_login_response(resp):
                 raise MoodleAuthError(
                     "La cookie de sesión (MOODLE_SESSION_COOKIE) es inválida o ha expirado.",
                     invalid_credentials=True,
@@ -267,9 +191,9 @@ class MoodleSession:
             self.is_authenticated = True
 
             user_disp = self.user_fullname or "Sesión SSO"
-            Logger.success(f"Autenticación exitosa mediante cookie! Conectado como: {user_disp}")
+            self._log("success", f"Sesión validada correctamente. Conectado como: {user_disp}")
             if self.sesskey:
-                Logger.info("Clave de sesión (sesskey) obtenida")
+                self._log("info", "Clave de sesión obtenida")
             return True
 
         user = username or self.config.user
@@ -277,11 +201,11 @@ class MoodleSession:
 
         if not user or not pwd:
             raise MoodleAuthError(
-                "Credenciales incompletas. Configure MOODLE_USER y MOODLE_PASSWORD.",
+                "Credenciales incompletas. Ingresá usuario y contraseña (o cookie).",
                 invalid_credentials=True,
             )
 
-        # Limpiar cookies previas antes de negociar un nuevo logintoken CSRF y MoodleSession
+        # Limpiar cookies previas antes de negociar un nuevo token CSRF y sesión
         self.client.cookies.clear()
 
         logintoken, anchor = self.extract_logintoken()
@@ -291,11 +215,12 @@ class MoodleSession:
             "logintoken": logintoken,
             "username": user,
             "password": pwd,
-            "rememberusername": "1"
+            "rememberusername": "1",
         }
 
-        Logger.info(f"Autenticando usuario '{user}' en Moodle...")
+        self._log("info", "Autenticando en Moodle...")
         try:
+            self._wait_rate_limit()
             resp = self.client.post(login_post_url, data=payload)
             resp.raise_for_status()
         except Exception as e:
@@ -315,7 +240,7 @@ class MoodleSession:
                 invalid_credentials=True,
             )
 
-        if "login/index.php" in str(resp.url) and tree.css_first("input[name='password']"):
+        if self.is_login_response(resp) and tree.css_first("input[name='password']"):
             raise MoodleAuthError(
                 "Fallo de autenticación: Las credenciales fueron rechazadas por Moodle.",
                 invalid_credentials=True,
@@ -325,23 +250,22 @@ class MoodleSession:
         self.user_fullname = self._extract_user_fullname(tree)
         self.is_authenticated = True
 
-        Logger.success(f"Autenticación exitosa! Sesión iniciada como: {self.user_fullname or user}")
+        self._log("success", f"Sesión iniciada correctamente: {self.user_fullname or 'Cuenta Moodle'}")
         if self.sesskey:
-            Logger.info("Clave de sesión (sesskey) obtenida")
+            self._log("info", "Clave de sesión obtenida")
 
         return True
 
     def _extract_sesskey(self, html_content: str) -> Optional[str]:
-        """Extrae el sesskey desde configuraciones de Javascript o HTML."""
-        match = re.search(r'["\']?sesskey["\']?\s*[:=]\s*["\']([a-zA-Z0-9_-]+)["\']', html_content)
-        if match:
-            return match.group(1)
-        match = re.search(r'[?&]sesskey=([a-zA-Z0-9_-]+)', html_content)
-        if match:
-            return match.group(1)
-        match = re.search(r'<input[^>]+name=["\']sesskey["\'][^>]+value=["\']([a-zA-Z0-9_-]+)["\']', html_content)
-        if match:
-            return match.group(1)
+        """Extrae el sesskey desde configuraciones JS o HTML."""
+        for pattern in (
+            r'["\']?sesskey["\']?\s*[:=]\s*["\']([a-zA-Z0-9_-]+)["\']',
+            r'[?&]sesskey=([a-zA-Z0-9_-]+)',
+            r'<input[^>]+name=["\']sesskey["\'][^>]+value=["\']([a-zA-Z0-9_-]+)["\']',
+        ):
+            match = re.search(pattern, html_content)
+            if match:
+                return match.group(1)
         return None
 
     def _extract_user_fullname(self, tree: LexborHTMLParser | str) -> Optional[str]:
@@ -365,55 +289,84 @@ class MoodleSession:
                 return text
         return None
 
-    @staticmethod
-    def _normalize_httpx_kwargs(kwargs: dict) -> dict:
-        """Adapta argumentos heredados de requests (stream, allow_redirects) a httpx."""
-        kwargs.pop("stream", None)
-        if "allow_redirects" in kwargs:
-            kwargs["follow_redirects"] = kwargs.pop("allow_redirects")
-        return kwargs
+    def _request_with_retry(self, method: str, target_url: str, **kwargs) -> httpx.Response:
+        retries = max(0, self.config.max_retries)
+        attempt = 0
+        while True:
+            self._wait_rate_limit()
+            try:
+                response = self.client.request(method, target_url, **kwargs)
+            except httpx.TransportError as exc:
+                if attempt >= retries:
+                    raise
+                self._log("warn", f"Error de red transitorio ({exc}); reintentando ({attempt + 1}/{retries})...")
+                time.sleep(0.5 * (2 ** attempt))
+                attempt += 1
+                continue
+
+            if response.status_code in _TRANSIENT_STATUS_CODES and attempt < retries:
+                response.close()
+                self._log(
+                    "warn",
+                    f"Respuesta HTTP {response.status_code}; reintentando ({attempt + 1}/{retries})...",
+                )
+                time.sleep(0.5 * (2 ** attempt))
+                attempt += 1
+                continue
+            return response
+
+    def _check_session_active(self, response: httpx.Response) -> httpx.Response:
+        if self.is_authenticated and self.is_login_response(response):
+            response.close()
+            raise MoodleAuthError("La sesión de Moodle expiró o fue invalidada. Volvé a iniciar sesión.")
+        return response
 
     def get(self, url_or_endpoint: str, **kwargs) -> httpx.Response:
-        """Petición GET sincronizada con caché RFC 9111 y detección de sesión expirada."""
-        if self.config.request_delay > 0:
-            time.sleep(self.config.request_delay)
+        """Petición GET con rate limit, reintentos transitorios y detección de sesión expirada."""
         target_url = self._resolve_url(url_or_endpoint)
-        self._normalize_httpx_kwargs(kwargs)
-        response = self.client.get(target_url, **kwargs)
-        if self.is_authenticated and self.is_login_response(response):
-            response.close()
-            raise MoodleAuthError("La sesión de Moodle expiró o fue invalidada. Volvé a iniciar sesión.")
-        return response
+        response = self._request_with_retry("GET", target_url, **kwargs)
+        return self._check_session_active(response)
 
     def post(self, url_or_endpoint: str, **kwargs) -> httpx.Response:
-        """Petición POST sincronizada con detección de sesión expirada."""
-        if self.config.request_delay > 0:
-            time.sleep(self.config.request_delay)
+        """Petición POST con rate limit y detección de sesión expirada."""
+        self._wait_rate_limit()
         target_url = self._resolve_url(url_or_endpoint)
-        self._normalize_httpx_kwargs(kwargs)
         response = self.client.post(target_url, **kwargs)
-        if self.is_authenticated and self.is_login_response(response):
-            response.close()
-            raise MoodleAuthError("La sesión de Moodle expiró o fue invalidada. Volvé a iniciar sesión.")
-        return response
+        return self._check_session_active(response)
 
-    async def aget(self, url_or_endpoint: str, **kwargs) -> httpx.Response:
-        """Petición GET asíncrona para TaskGroup."""
+    @contextmanager
+    def stream_get(self, url_or_endpoint: str, **kwargs) -> Iterator[httpx.Response]:
+        """Descarga en streaming real (sin cargar el archivo completo en memoria)."""
         target_url = self._resolve_url(url_or_endpoint)
-        self._normalize_httpx_kwargs(kwargs)
-        response = await self.async_client.get(target_url, **kwargs)
-        if self.is_authenticated and self.is_login_response(response):
-            await response.aclose()
-            raise MoodleAuthError("La sesión de Moodle expiró o fue invalidada. Volvé a iniciar sesión.")
-        return response
+        retries = max(0, self.config.max_retries)
+        attempt = 0
+        while True:
+            self._wait_rate_limit()
+            try:
+                cm = self.client.stream("GET", target_url, **kwargs)
+                response = cm.__enter__()
+            except httpx.TransportError as exc:
+                if attempt >= retries:
+                    raise
+                self._log("warn", f"Error de red transitorio ({exc}); reintentando ({attempt + 1}/{retries})...")
+                time.sleep(0.5 * (2 ** attempt))
+                attempt += 1
+                continue
 
-    async def apost(self, url_or_endpoint: str, **kwargs) -> httpx.Response:
-        """Petición POST asíncrona para TaskGroup."""
-        target_url = self._resolve_url(url_or_endpoint)
-        self._normalize_httpx_kwargs(kwargs)
-        response = await self.async_client.post(target_url, **kwargs)
-        if self.is_authenticated and self.is_login_response(response):
-            await response.aclose()
-            raise MoodleAuthError("La sesión de Moodle expiró o fue invalidada. Volvé a iniciar sesión.")
-        return response
+            if response.status_code in _TRANSIENT_STATUS_CODES and attempt < retries:
+                cm.__exit__(None, None, None)
+                self._log(
+                    "warn",
+                    f"Respuesta HTTP {response.status_code}; reintentando ({attempt + 1}/{retries})...",
+                )
+                time.sleep(0.5 * (2 ** attempt))
+                attempt += 1
+                continue
 
+            try:
+                if self.is_authenticated and self.is_login_response(response):
+                    raise MoodleAuthError("La sesión de Moodle expiró durante la descarga. Volvé a iniciar sesión.")
+                yield response
+            finally:
+                cm.__exit__(None, None, None)
+            return

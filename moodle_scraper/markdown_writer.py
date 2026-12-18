@@ -1,6 +1,7 @@
 """
-Formateador de Markdown para Moodle: Conversión de HTML a Markdown limpio y
+Formateador de Markdown para Moodle: conversión de HTML a Markdown limpio y
 generación de documentos consolidados de teoría y resúmenes por tema.
+No importa Logger ni PoodleUI; emite eventos opcionales en BusEventos.
 """
 
 import datetime
@@ -8,11 +9,13 @@ import os
 import re
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
+
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from moodle_scraper.parser import Course, CourseSection, CourseModule, FileItem
-from moodle_scraper.utils import Logger, make_absolute_url
+from moodle_scraper.eventos import BusEventos, Evento
+from moodle_scraper.parser import Course, CourseModule, CourseSection
+from moodle_scraper.utils import make_absolute_url
 
 
 def _iter_children(node: LexborNode):
@@ -53,7 +56,7 @@ def extract_image_source(image) -> str:
 
 
 class MarkdownFormatter:
-    """Convierte fragmentos de HTML de Moodle a texto Markdown limpio y formateado con selectolax."""
+    """Convierte fragmentos de HTML de Moodle a texto Markdown limpio con selectolax."""
 
     @classmethod
     def html_to_markdown(
@@ -67,8 +70,7 @@ class MarkdownFormatter:
             return ""
 
         tree = LexborHTMLParser(html_str)
-        
-        # Eliminar elementos no deseados
+
         for tag in tree.css("script, style, meta, noscript, svg"):
             tag.decompose()
 
@@ -88,54 +90,53 @@ class MarkdownFormatter:
         """Renderiza recursivamente nodos del DOM a sintaxis Markdown."""
         if node.tag == "-text":
             text = node.text(strip=False)
-            # Reemplazar múltiples espacios sin perder saltos
-            return re.sub(r'[ \t\r\f\v]+', ' ', text)
+            return re.sub(r"[ \t\r\f\v]+", " ", text)
 
         tag_name = node.tag.lower()
         children_text = "".join(
             cls._render_node(child, image_paths, image_base_url) for child in _iter_children(node)
         )
 
-        if tag_name in ["h1", "h2", "h3", "h4", "h5", "h6"]:
+        if tag_name in ("h1", "h2", "h3", "h4", "h5", "h6"):
             level = int(tag_name[1])
-            hashes = "#" * min(level + 1, 6)  # Nivel relativo
+            hashes = "#" * min(level + 1, 6)
             clean_title = children_text.strip()
             return f"\n\n{hashes} {clean_title}\n\n" if clean_title else ""
 
-        elif tag_name == "p":
+        if tag_name == "p":
             clean_p = children_text.strip()
             return f"\n\n{clean_p}\n\n" if clean_p else ""
 
-        elif tag_name in ["strong", "b"]:
+        if tag_name in ("strong", "b"):
             t = children_text.strip()
             return f"**{t}**" if t else ""
 
-        elif tag_name in ["em", "i"]:
+        if tag_name in ("em", "i"):
             t = children_text.strip()
             return f"*{t}*" if t else ""
 
-        elif tag_name == "u":
+        if tag_name == "u":
             t = children_text.strip()
             return f"<u>{t}</u>" if t else ""
 
-        elif tag_name in ["s", "strike", "del"]:
+        if tag_name in ("s", "strike", "del"):
             t = children_text.strip()
             return f"~~{t}~~" if t else ""
 
-        elif tag_name == "code":
+        if tag_name == "code":
             t = children_text.strip()
             return f"`{t}`" if t else ""
 
-        elif tag_name == "pre":
+        if tag_name == "pre":
             t = node.text()
             return f"\n\n```\n{t.strip()}\n```\n\n"
 
-        elif tag_name == "blockquote":
+        if tag_name == "blockquote":
             lines = children_text.strip().splitlines()
             quoted = "\n".join(f"> {line}" for line in lines if line.strip())
             return f"\n\n{quoted}\n\n" if quoted else ""
 
-        elif tag_name == "ul":
+        if tag_name == "ul":
             items = []
             for child in _iter_children(node):
                 if child.tag.lower() == "li":
@@ -144,7 +145,7 @@ class MarkdownFormatter:
                         items.append(f"- {li_text}")
             return "\n" + "\n".join(items) + "\n" if items else ""
 
-        elif tag_name == "ol":
+        if tag_name == "ol":
             items = []
             idx = 1
             for child in _iter_children(node):
@@ -155,10 +156,10 @@ class MarkdownFormatter:
                         idx += 1
             return "\n" + "\n".join(items) + "\n" if items else ""
 
-        elif tag_name == "li":
+        if tag_name == "li":
             return children_text.strip()
 
-        elif tag_name == "a":
+        if tag_name == "a":
             attrs = node.attributes or {}
             href = attrs.get("href", "")
             text = children_text.strip() or href
@@ -166,7 +167,7 @@ class MarkdownFormatter:
                 return f"[{text}]({href})"
             return text
 
-        elif tag_name == "img":
+        if tag_name == "img":
             src = extract_image_source(node)
             attrs = node.attributes or {}
             alt = attrs.get("alt", "imagen")
@@ -176,40 +177,33 @@ class MarkdownFormatter:
                 return f"![{alt}]({local_path})"
             return ""
 
-        elif tag_name == "hr":
+        if tag_name == "hr":
             return "\n\n---\n\n"
 
-        elif tag_name == "br":
+        if tag_name == "br":
             return "  \n"
 
-        elif tag_name == "table":
+        if tag_name == "table":
             return cls._render_table(node)
 
-        # Contenedores neutros (div, span, section, article, body, etc.)
         return children_text
 
     @classmethod
     def _render_table(cls, table_tag: LexborNode) -> str:
-        """Renderiza tablas HTML simples a Markdown con selectolax."""
+        """Renderiza tablas HTML simples a Markdown."""
         rows = table_tag.css("tr")
         if not rows:
             return ""
 
         md_rows = []
-        col_count = 0
-
         for r_idx, tr in enumerate(rows):
             cells = tr.css("th, td")
             if not cells:
                 continue
-            col_count = max(col_count, len(cells))
             row_vals = [c.text(strip=True).replace("|", "\\|") for c in cells]
             md_rows.append("| " + " | ".join(row_vals) + " |")
-
-            # Encabezado separador después de la primera fila
             if r_idx == 0:
-                sep = "| " + " | ".join(["---"] * len(cells)) + " |"
-                md_rows.append(sep)
+                md_rows.append("| " + " | ".join(["---"] * len(cells)) + " |")
 
         return "\n\n" + "\n".join(md_rows) + "\n\n"
 
@@ -218,41 +212,43 @@ class CourseMarkdownWriter:
     """Escribe los archivos Markdown consolidados y resúmenes por tema."""
 
     @staticmethod
+    def _emit_saved(bus_eventos: Optional[BusEventos], label: str) -> None:
+        if bus_eventos is not None:
+            bus_eventos.publicar(Evento("markdown_guardado", {"archivo": label}))
+
+    @staticmethod
     def generate_consolidated_markdown(
         course: Course,
         sections: List[CourseSection],
         output_file: Path,
         image_paths: Optional[Mapping[str, Path]] = None,
         image_base_url: Optional[str] = None,
+        bus_eventos: Optional[BusEventos] = None,
     ) -> None:
-        """
-        Genera notas_y_teoria_completa.md con todo el contenido textual,
-        etiquetas y teoría explicativa organizada cronológicamente por secciones.
-        """
+        """Genera notas_y_teoria_completa.md con todo el contenido textual del curso."""
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        host = urlparse(image_base_url).hostname if image_base_url else ""
+        origin_label = f"Moodle ({host})" if host else "Moodle"
         relative_images = CourseMarkdownWriter._relative_image_paths(output_file, image_paths)
         lines = [
             f"# 📚 {course.name}",
-            f"\n> **Moodle ITU UNCUYO** | *Documento generado automáticamente el {now}*",
+            f"\n> **{origin_label}** | *Documento generado automáticamente el {now}*",
             "\n---",
-            "\n## 📑 Índice de Contenidos\n"
+            "\n## 📑 Índice de Contenidos\n",
         ]
 
-        # 1. Tabla de contenidos
         for idx, sec in enumerate(sections, 1):
-            anchor = re.sub(r'[^a-zA-Z0-9_-]', '', sec.name.lower().replace(" ", "-"))
+            anchor = re.sub(r"[^a-zA-Z0-9_-]", "", sec.name.lower().replace(" ", "-"))
             display_title = f"{sec.parent_name} > {sec.name}" if sec.parent_name else sec.name
             lines.append(f"{idx}. [{display_title}](#{anchor})")
 
         lines.append("\n---\n")
 
-        # 2. Contenido detallado por sección
         for sec in sections:
-            anchor = re.sub(r'[^a-zA-Z0-9_-]', '', sec.name.lower().replace(" ", "-"))
+            anchor = re.sub(r"[^a-zA-Z0-9_-]", "", sec.name.lower().replace(" ", "-"))
             display_title = f"{sec.parent_name} > {sec.name}" if sec.parent_name else sec.name
-            lines.append(f"## <a id=\"{anchor}\"></a>{display_title}\n")
+            lines.append(f'## <a id="{anchor}"></a>{display_title}\n')
 
-            # Resumen o texto introductorio de la sección
             if sec.summary_html:
                 sec_md = MarkdownFormatter.html_to_markdown(
                     sec.summary_html,
@@ -282,10 +278,8 @@ class CourseMarkdownWriter:
             lines.append("\n---\n")
 
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-
-        Logger.text_saved(f"{output_file.name} ({output_file.parent.name})")
+        output_file.write_text("\n".join(lines), encoding="utf-8")
+        CourseMarkdownWriter._emit_saved(bus_eventos, f"{output_file.name} ({output_file.parent.name})")
 
     @staticmethod
     def generate_section_summary(
@@ -294,17 +288,16 @@ class CourseMarkdownWriter:
         output_file: Path,
         image_paths: Optional[Mapping[str, Path]] = None,
         image_base_url: Optional[str] = None,
+        bus_eventos: Optional[BusEventos] = None,
     ) -> None:
-        """
-        Genera resumen_tema.md dentro de la carpeta específica del tema.
-        """
+        """Genera resumen_tema.md dentro de la carpeta específica del tema."""
         relative_images = CourseMarkdownWriter._relative_image_paths(output_file, image_paths)
         header_title = f"{section.parent_name} - {section.name}" if section.parent_name else section.name
         lines = [
             f"# 📖 {header_title}",
             f"\n> Curso: **{course.name}**",
             "\n---",
-            "\n### 📝 Resumen y Explicación de la Unidad\n"
+            "\n### 📝 Resumen y Explicación de la Unidad\n",
         ]
 
         if section.summary_html:
@@ -332,10 +325,8 @@ class CourseMarkdownWriter:
             )
 
         output_file.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-
-        Logger.text_saved(f"resumen_tema.md -> {output_file.parent.name}")
+        output_file.write_text("\n".join(lines), encoding="utf-8")
+        CourseMarkdownWriter._emit_saved(bus_eventos, f"resumen_tema.md -> {output_file.parent.name}")
 
     @staticmethod
     def _append_module_to_lines(
@@ -357,13 +348,11 @@ class CourseMarkdownWriter:
             "forum": "💬 [Foro/Debate]",
             "book": "📖 [Libro]",
             "quiz": "❓ [Cuestionario]",
-            "other": "📌 [Actividad]"
+            "other": "📌 [Actividad]",
         }
         type_badge = icons.get(mod.mod_type, "📌")
-
         lines.append(f"### {type_badge} {mod.name}\n")
 
-        # Texto/HTML de etiquetas o contenido directo
         if mod.content_html:
             content_md = MarkdownFormatter.html_to_markdown(
                 mod.content_html,
@@ -375,7 +364,6 @@ class CourseMarkdownWriter:
         elif mod.content_text:
             lines.append(f"{mod.content_text}\n")
 
-        # Descripción del recurso
         if mod.description_html:
             desc_md = MarkdownFormatter.html_to_markdown(
                 mod.description_html,
@@ -387,7 +375,6 @@ class CourseMarkdownWriter:
         elif mod.description_text:
             lines.append(f"**Descripción:** {mod.description_text}\n")
 
-        # Enlace externo o enlace de tarea si aplica
         if mod.external_url:
             lines.append(f"- 🌐 **Enlace externo:** [{mod.external_url}]({mod.external_url})\n")
         elif mod.url and mod.mod_type == "url":
@@ -395,7 +382,6 @@ class CourseMarkdownWriter:
         elif mod.url and mod.mod_type == "assign":
             lines.append(f"- 📋 **Entrega en Moodle:** [{mod.name}]({mod.url})\n")
 
-        # Archivos adjuntos o contenidos
         if mod.files:
             lines.append("**Archivos asociados:**")
             for f in mod.files:
@@ -419,7 +405,6 @@ class CourseMarkdownWriter:
         """Convierte rutas locales de imágenes a enlaces relativos al Markdown."""
         if not image_paths:
             return {}
-
         return {
             source: quote(
                 os.path.relpath(path, output_file.parent).replace(os.sep, "/"),

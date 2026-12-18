@@ -267,3 +267,43 @@ def test_execute_download_jobs_records_manifest_after_download(tmp_path):
     assert entry["status"] == "ok"
     assert entry["size"] == 5
     assert (tmp_path / "manifest.json").exists()
+
+
+def test_download_course_images_records_and_resumes_from_manifest(tmp_path):
+    scraper = _make_scraper()
+    image_url = "https://moodle.test/moodle/pluginfile.php/1/diagrama.png"
+    image_dir = tmp_path / "imagenes"
+    image_dir.mkdir(parents=True)
+    saved_path = image_dir / "diagrama-abc.png"
+    saved_path.write_bytes(b"imgbytes")
+    scraper.downloader.download_file.return_value = (
+        True,
+        saved_path,
+        "Descargado correctamente",
+    )
+
+    manifest = RunManifest(tmp_path, course_id="1", course_name="Curso")
+    section = CourseSection(
+        id="sec-1",
+        section_number=1,
+        name="Tema 1",
+        summary_html=f'<img src="{image_url}" alt="Diagrama">',
+    )
+
+    stats_first = CourseProcessingStats()
+    paths_first = scraper._download_course_images([section], tmp_path, stats_first, manifest=manifest)
+    manifest.save()
+
+    assert paths_first == {image_url: saved_path}
+    assert stats_first.images_downloaded == 1
+    assert manifest.get(image_url, image_dir)["status"] == "ok"
+
+    scraper.downloader.download_file.reset_mock()
+    reloaded = RunManifest(tmp_path)
+    stats_second = CourseProcessingStats()
+    paths_second = scraper._download_course_images([section], tmp_path, stats_second, manifest=reloaded)
+
+    scraper.downloader.download_file.assert_not_called()
+    assert paths_second == {image_url: saved_path}
+    assert stats_second.images_skipped == 1
+

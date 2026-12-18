@@ -1,11 +1,13 @@
 """
-Pruebas unitarias para resolución de nombres de archivo y cabeceras Content-Disposition.
+Pruebas unitarias para resolución de nombres de archivo, cabeceras Content-Disposition
+y descargas en streaming con httpx (sin dependencia de requests).
 """
 
-from unittest.mock import MagicMock, patch
+from contextlib import contextmanager
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
-import requests
 
 from moodle_scraper.config import ScraperConfig
 from moodle_scraper.downloader import Downloader
@@ -13,89 +15,94 @@ from moodle_scraper.manifest import sha256_file
 from moodle_scraper.session import MoodleAuthError, MoodleSession
 
 
-def _make_downloader():
+def _make_stream_mock(response):
+    @contextmanager
+    def _cm(_url, **_kwargs):
+        yield response
+
+    return _cm
+
+
+def _make_downloader(response=None):
     session_mock = MagicMock()
+    if response is not None:
+        session_mock.stream_get.side_effect = _make_stream_mock(response)
     config = ScraperConfig()
     return Downloader(session_mock, config)
 
 
+def _mock_response(url: str, headers: dict, chunks=None):
+    response = MagicMock(spec=httpx.Response)
+    response.url = url
+    response.headers = headers
+    response.raise_for_status.return_value = None
+    response.iter_bytes.return_value = chunks if chunks is not None else []
+    return response
+
+
 def test_extract_filename_rfc5987():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {
-        "Content-Disposition": "attachment; filename*=UTF-8''Gu%C3%ADa%20de%20Trabajos%20Pr%C3%A1cticos.pdf"
-    }
-    filename = downloader.extract_filename_from_headers(resp)
-    assert filename == "Guía de Trabajos Prácticos.pdf"
+    resp = _mock_response(
+        "https://moodle.test/file",
+        {"Content-Disposition": "attachment; filename*=UTF-8''Gu%C3%ADa%20de%20Trabajos%20Pr%C3%A1cticos.pdf"},
+    )
+    assert downloader.extract_filename_from_headers(resp) == "Guía de Trabajos Prácticos.pdf"
 
 
 def test_extract_filename_standard_quotes():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {
-        "Content-Disposition": 'attachment; filename="Teoria_Arquitectura_2025.pptx"'
-    }
-    filename = downloader.extract_filename_from_headers(resp)
-    assert filename == "Teoria_Arquitectura_2025.pptx"
+    resp = _mock_response(
+        "https://moodle.test/file",
+        {"Content-Disposition": 'attachment; filename="Teoria_Arquitectura_2025.pptx"'},
+    )
+    assert downloader.extract_filename_from_headers(resp) == "Teoria_Arquitectura_2025.pptx"
 
 
 def test_resolve_filename_fallback_with_content_type():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {
-        "Content-Type": "application/pdf"
-    }
-    resp.url = "https://aulas.itu.uncu.edu.ar/itu/mod/resource/view.php?id=999"
-
-    filename = downloader.resolve_filename(resp, fallback_name="Resumen de Cursada")
-    assert filename == "Resumen de Cursada.pdf"
+    resp = _mock_response(
+        "https://aulas.itu.uncu.edu.ar/itu/mod/resource/view.php?id=999",
+        {"Content-Type": "application/pdf"},
+    )
+    assert downloader.resolve_filename(resp, fallback_name="Resumen de Cursada") == "Resumen de Cursada.pdf"
 
 
 def test_resolve_filename_from_url_path():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {}
-    resp.url = "https://aulas.itu.uncu.edu.ar/itu/pluginfile.php/123/mod_resource/content/1/Presentacion.pdf"
-
-    filename = downloader.resolve_filename(resp, fallback_name="Default")
-    assert filename == "Presentacion.pdf"
+    resp = _mock_response(
+        "https://aulas.itu.uncu.edu.ar/itu/pluginfile.php/123/mod_resource/content/1/Presentacion.pdf",
+        {},
+    )
+    assert downloader.resolve_filename(resp, fallback_name="Default") == "Presentacion.pdf"
 
 
 def test_extract_filename_repairs_utf8_read_as_latin1():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {
-        "Content-Disposition": 'attachment; filename="PresentaciÃ³n.pdf"'
-    }
-
-    filename = downloader.extract_filename_from_headers(resp)
-    assert filename == "Presentación.pdf"
+    resp = _mock_response(
+        "https://moodle.test/file",
+        {"Content-Disposition": 'attachment; filename="PresentaciÃ³n.pdf"'},
+    )
+    assert downloader.extract_filename_from_headers(resp) == "Presentación.pdf"
 
 
 def test_resolve_filename_repairs_mojibake_before_sanitizing():
     downloader = _make_downloader()
-    resp = MagicMock(spec=requests.Response)
-    resp.headers = {
-        "Content-Disposition": 'attachment; filename="InvestigaciÃ³n.pdf"'
-    }
-    resp.url = "https://moodle.test/pluginfile.php/1/InvestigaciÃ³n.pdf"
-
+    resp = _mock_response(
+        "https://moodle.test/pluginfile.php/1/InvestigaciÃ³n.pdf",
+        {"Content-Disposition": 'attachment; filename="InvestigaciÃ³n.pdf"'},
+    )
     filename = downloader.resolve_filename(resp)
-
     assert filename == "Investigacion.pdf"
     assert "A3" not in filename
 
 
 def test_download_file_adds_suffix_before_extension(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Disposition": 'inline; filename="image.png"',
-        "Content-Length": "4",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/image.png"
-    response.iter_content.return_value = [b"data"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/image.png",
+        {"Content-Disposition": 'inline; filename="image.png"', "Content-Length": "4"},
+        chunks=[b"data"],
+    )
+    downloader = _make_downloader(response)
 
     success, path, _ = downloader.download_file(
         response.url,
@@ -109,15 +116,12 @@ def test_download_file_adds_suffix_before_extension(tmp_path):
 
 
 def test_download_file_rejects_non_image_content_type(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Length": "100",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/image.png"
-    response.iter_content.return_value = [b"<html>login</html>"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/image.png",
+        {"Content-Type": "text/html; charset=utf-8", "Content-Length": "100"},
+        chunks=[b"<html>login</html>"],
+    )
+    downloader = _make_downloader(response)
 
     success, path, msg = downloader.download_file(
         response.url,
@@ -129,19 +133,15 @@ def test_download_file_rejects_non_image_content_type(tmp_path):
     assert path is None
     assert "Tipo de contenido no permitido" in msg
     assert not (tmp_path / "image.png").exists()
-    response.close.assert_called_once()
 
 
 def test_download_file_accepts_octet_stream_for_image_extension(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": "4",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/image.png"
-    response.iter_content.return_value = [b"data"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/image.png",
+        {"Content-Type": "application/octet-stream", "Content-Length": "4"},
+        chunks=[b"data"],
+    )
+    downloader = _make_downloader(response)
 
     success, path, _ = downloader.download_file(
         response.url,
@@ -154,14 +154,11 @@ def test_download_file_accepts_octet_stream_for_image_extension(tmp_path):
 
 
 def test_download_file_rejects_oversized_by_content_length(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "image/png",
-        "Content-Length": "100",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/image.png"
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/image.png",
+        {"Content-Type": "image/png", "Content-Length": "100"},
+    )
+    downloader = _make_downloader(response)
 
     success, path, msg = downloader.download_file(
         response.url,
@@ -174,19 +171,15 @@ def test_download_file_rejects_oversized_by_content_length(tmp_path):
     assert path is None
     assert "tamaño máximo" in msg
     assert list(tmp_path.iterdir()) == []
-    response.close.assert_called_once()
 
 
 def test_download_file_rejects_oversized_while_streaming(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "image/png",
-        "Content-Disposition": 'inline; filename="image.png"',
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/image.png"
-    response.iter_content.return_value = [b"0123456789ABCDEF"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/image.png",
+        {"Content-Type": "image/png", "Content-Disposition": 'inline; filename="image.png"'},
+        chunks=[b"0123456789ABCDEF"],
+    )
+    downloader = _make_downloader(response)
 
     success, path, msg = downloader.download_file(
         response.url,
@@ -202,15 +195,15 @@ def test_download_file_rejects_oversized_while_streaming(tmp_path):
 
 
 def test_download_file_rejects_html_when_a_binary_is_expected(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "text/html; charset=utf-8",
-        "Content-Disposition": 'attachment; filename="documento.pdf"',
-        "Content-Length": "100",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/documento.pdf"
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/documento.pdf",
+        {
+            "Content-Type": "text/html; charset=utf-8",
+            "Content-Disposition": 'attachment; filename="documento.pdf"',
+            "Content-Length": "100",
+        },
+    )
+    downloader = _make_downloader(response)
 
     success, path, msg = downloader.download_file(response.url, tmp_path)
 
@@ -225,29 +218,27 @@ def test_download_file_raises_when_moodle_redirects_to_login(tmp_path):
     session = MoodleSession(config)
     downloader = Downloader(session, config)
 
-    response = MagicMock(spec=requests.Response)
-    response.url = "https://moodle.test/moodle/login/index.php"
-    response.headers = {"Content-Type": "text/html"}
-    response.raise_for_status.return_value = None
+    response = _mock_response(
+        "https://moodle.test/moodle/login/index.php",
+        {"Content-Type": "text/html"},
+    )
+    session.stream_get = _make_stream_mock(response)
 
-    with patch.object(session.session, "get", return_value=response):
-        with pytest.raises(MoodleAuthError):
-            downloader.download_file("https://moodle.test/moodle/pluginfile.php/1/a.pdf", tmp_path)
-
-    response.close.assert_called_once()
+    with pytest.raises(MoodleAuthError):
+        downloader.download_file("https://moodle.test/moodle/pluginfile.php/1/a.pdf", tmp_path)
 
 
 def test_download_file_rejects_incomplete_download(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "application/pdf",
-        "Content-Disposition": 'attachment; filename="documento.pdf"',
-        "Content-Length": "100",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/documento.pdf"
-    response.iter_content.return_value = [b"corto"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/documento.pdf",
+        {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": 'attachment; filename="documento.pdf"',
+            "Content-Length": "100",
+        },
+        chunks=[b"corto"],
+    )
+    downloader = _make_downloader(response)
 
     success, path, msg = downloader.download_file(response.url, tmp_path)
 
@@ -258,16 +249,16 @@ def test_download_file_rejects_incomplete_download(tmp_path):
 
 
 def test_download_file_records_size_and_sha256(tmp_path):
-    downloader = _make_downloader()
-    response = MagicMock(spec=requests.Response)
-    response.headers = {
-        "Content-Type": "application/pdf",
-        "Content-Disposition": 'attachment; filename="documento.pdf"',
-        "Content-Length": "4",
-    }
-    response.url = "https://moodle.test/pluginfile.php/1/documento.pdf"
-    response.iter_content.return_value = [b"data"]
-    downloader.session.get.return_value = response
+    response = _mock_response(
+        "https://moodle.test/pluginfile.php/1/documento.pdf",
+        {
+            "Content-Type": "application/pdf",
+            "Content-Disposition": 'attachment; filename="documento.pdf"',
+            "Content-Length": "4",
+        },
+        chunks=[b"data"],
+    )
+    downloader = _make_downloader(response)
     metadata = {}
 
     success, path, _ = downloader.download_file(

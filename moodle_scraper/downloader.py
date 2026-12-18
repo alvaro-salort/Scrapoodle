@@ -1,6 +1,7 @@
 """
-Módulo de Descarga: Descargas en streaming con httpx y hishel (RFC 9111),
-resolución de Content-Disposition, anti-duplicados, reanudación y barras de progreso rich.
+Módulo de Descarga: streaming HTTP real con httpx, resolución de
+Content-Disposition, validación de tipo/tamaño, escritura atómica y SHA-256.
+No importa Logger ni PoodleUI; publica eventos en BusEventos.
 """
 
 import hashlib
@@ -13,11 +14,10 @@ from typing import Optional, Tuple
 from urllib.parse import unquote, urlparse
 
 from moodle_scraper.config import ScraperConfig
-from moodle_scraper.eventos import Evento
+from moodle_scraper.eventos import BusEventos, Evento
 from moodle_scraper.manifest import sha256_file
-from moodle_scraper.observadores import crear_bus_por_defecto
-from moodle_scraper.session import MoodleSession, MoodleAuthError
-from moodle_scraper.utils import sanitize_filename, format_bytes
+from moodle_scraper.session import MoodleAuthError, MoodleSession
+from moodle_scraper.utils import format_bytes, redact_sensitive, sanitize_filename
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".avif"}
 
@@ -49,12 +49,17 @@ class _DownloadIncomplete(Exception):
 
 
 class Downloader:
-    """Administra la descarga de archivos y recursos multimedia de Moodle con httpx y hishel."""
+    """Administra la descarga en streaming de archivos y recursos de Moodle."""
 
-    def __init__(self, session: MoodleSession, config: ScraperConfig, bus_eventos=None):
+    def __init__(
+        self,
+        session: MoodleSession,
+        config: ScraperConfig,
+        bus_eventos: Optional[BusEventos] = None,
+    ):
         self.session = session
         self.config = config
-        self.bus_eventos = bus_eventos or crear_bus_por_defecto()
+        self.bus_eventos = bus_eventos if bus_eventos is not None else BusEventos()
 
     def _emitir(self, tipo: str, **datos) -> None:
         self.bus_eventos.publicar(Evento(tipo, datos))
@@ -69,29 +74,22 @@ class Downloader:
         if not cd:
             return None
 
-        # RFC 5987: filename*=UTF-8''nombre.pdf
-        match_rfc5987 = re.search(r"filename\*\s*=\s*(?:UTF-8|iso-8859-1)?\'\'([^;]+)", cd, re.IGNORECASE)
+        match_rfc5987 = re.search(r"filename\*\s*=\s*(?:UTF-8|iso-8859-1)?''([^;]+)", cd, re.IGNORECASE)
         if match_rfc5987:
-            encoded_name = match_rfc5987.group(1)
-            return _repair_text(unquote(encoded_name).strip(' \t\r\n"'))
+            return _repair_text(unquote(match_rfc5987.group(1)).strip(' \t\r\n"'))
 
-        # RFC 2616 estándar: filename="nombre.pdf"
         match_std = re.search(r'filename\s*=\s*"([^"]+)"', cd, re.IGNORECASE)
         if match_std:
             return _repair_text(match_std.group(1).strip())
 
-        match_unquoted = re.search(r'filename\s*=\s*([^;]+)', cd, re.IGNORECASE)
+        match_unquoted = re.search(r"filename\s*=\s*([^;]+)", cd, re.IGNORECASE)
         if match_unquoted:
             return _repair_text(match_unquoted.group(1).strip(' \t\r\n"'))
 
         return None
 
-    def resolve_filename(
-        self,
-        response,
-        fallback_name: Optional[str] = None
-    ) -> str:
-        """Resuelve el nombre real del archivo analizando headers, URLs y Content-Type."""
+    def resolve_filename(self, response, fallback_name: Optional[str] = None) -> str:
+        """Resuelve el nombre real del archivo desde headers, URL o Content-Type."""
         header_name = self.extract_filename_from_headers(response)
         if header_name:
             return sanitize_filename(header_name)
@@ -142,112 +140,142 @@ class Downloader:
         metadata_out: Optional[dict] = None,
         progress_callback=None,
     ) -> Tuple[bool, Optional[Path], str]:
-        """Descarga un archivo con streaming y caché RFC 9111."""
+        """Descarga un archivo en streaming verificando tipo, tamaño y atomicidad."""
         dest_dir.mkdir(parents=True, exist_ok=True)
+        safe_url = redact_sensitive(url)
 
         try:
-            if hasattr(self.session, "get"):
-                response = self.session.get(url, stream=True)
-            elif hasattr(self.session, "client"):
-                response = self.session.client.get(url)
-            else:
-                response = None
-            if hasattr(response, "raise_for_status"):
-                response.raise_for_status()
+            with self.session.stream_get(url) as response:
+                if hasattr(response, "raise_for_status"):
+                    response.raise_for_status()
+
+                if isinstance(self.session, MoodleSession) and self.session.is_login_response(response):
+                    raise MoodleAuthError(
+                        "La sesión de Moodle expiró durante la descarga. Volvé a iniciar sesión."
+                    )
+
+                raw_ct = response.headers.get("Content-Type", "") if hasattr(response, "headers") else ""
+                content_type = raw_ct.split(";")[0].strip().lower() if isinstance(raw_ct, str) else ""
+                if not self._is_content_type_allowed(content_type, url, allowed_content_prefix):
+                    self._emitir(
+                        "log",
+                        nivel="warn",
+                        mensaje=f"Descarga omitida por tipo de contenido no permitido ({content_type or 'desconocido'}): {safe_url}",
+                    )
+                    return False, None, f"Tipo de contenido no permitido: {content_type or 'desconocido'}"
+
+                filename = self.resolve_filename(response, fallback_name)
+                if filename_suffix:
+                    path = Path(filename)
+                    filename = f"{path.stem}-{sanitize_filename(filename_suffix)}{path.suffix}"
+                target_path = dest_dir / filename
+                temp_path = dest_dir / f"{filename}.part"
+
+                if (
+                    content_type.startswith("text/html")
+                    and target_path.suffix.lower() not in (".html", ".htm")
+                ):
+                    self._emitir(
+                        "log",
+                        nivel="warn",
+                        mensaje=f"Se recibió HTML en lugar de un archivo descargable: {safe_url}",
+                    )
+                    return False, None, "La respuesta es HTML y no un archivo descargable (¿sesión expirada?)"
+
+                cl_header = response.headers.get("Content-Length") if hasattr(response, "headers") else None
+                total_bytes = int(cl_header) if isinstance(cl_header, (str, int)) and str(cl_header).isdigit() else None
+                formatted_total = format_bytes(total_bytes) if total_bytes else "desconocido"
+
+                if max_bytes is not None and total_bytes is not None and total_bytes > max_bytes:
+                    self._emitir(
+                        "log",
+                        nivel="warn",
+                        mensaje=f"Descarga omitida por tamaño excesivo ({format_bytes(total_bytes)} > {format_bytes(max_bytes)}): {safe_url}",
+                    )
+                    return False, None, f"El archivo excede el tamaño máximo permitido ({format_bytes(max_bytes)})"
+
+                if target_path.exists() and not self.config.overwrite_existing:
+                    local_size = target_path.stat().st_size
+                    if (total_bytes and local_size == total_bytes) or (not total_bytes and local_size > 0):
+                        self._emitir("descarga_omitida", archivo=filename, tamano=format_bytes(local_size))
+                        if metadata_out is not None:
+                            metadata_out.update({
+                                "url": url,
+                                "size": local_size,
+                                "sha256": sha256_file(target_path),
+                            })
+                        return True, target_path, "Omitido por existencia previa"
+
+                return self._stream_to_disk(
+                    response=response,
+                    url=url,
+                    safe_url=safe_url,
+                    filename=filename,
+                    target_path=target_path,
+                    temp_path=temp_path,
+                    source_info=source_info,
+                    total_bytes=total_bytes,
+                    formatted_total=formatted_total,
+                    max_bytes=max_bytes,
+                    metadata_out=metadata_out,
+                    progress_callback=progress_callback,
+                )
         except MoodleAuthError:
             raise
         except Exception as e:
-            self._emitir("log", nivel="error", mensaje=f"Fallo al solicitar descarga de {url}: {e}")
-            return False, None, f"Error de red: {e}"
+            safe_error = redact_sensitive(str(e))
+            self._emitir("log", nivel="error", mensaje=f"Fallo al solicitar descarga de {safe_url}: {safe_error}")
+            return False, None, f"Error de red: {safe_error}"
 
-        if isinstance(self.session, MoodleSession) and self.session.is_login_response(response):
-            if hasattr(response, "close"):
-                response.close()
-            raise MoodleAuthError("La sesión de Moodle expiró durante la descarga. Volvé a iniciar sesión.")
-
-        raw_ct = response.headers.get("Content-Type", "") if hasattr(response, "headers") else ""
-        content_type = raw_ct.split(";")[0].strip().lower() if isinstance(raw_ct, str) else ""
-        if not self._is_content_type_allowed(content_type, url, allowed_content_prefix):
-            if hasattr(response, "close"):
-                response.close()
-            self._emitir("log", nivel="warn", mensaje=f"Descarga omitida por tipo de contenido no permitido ({content_type or 'desconocido'}): {url}")
-            return False, None, f"Tipo de contenido no permitido: {content_type or 'desconocido'}"
-
-        filename = self.resolve_filename(response, fallback_name)
-        if filename_suffix:
-            path = Path(filename)
-            filename = f"{path.stem}-{sanitize_filename(filename_suffix)}{path.suffix}"
-        target_path = dest_dir / filename
-        temp_path = dest_dir / f"{filename}.part"
-
-        if (
-            content_type.startswith("text/html")
-            and target_path.suffix.lower() not in (".html", ".htm")
-        ):
-            if hasattr(response, "close"):
-                response.close()
-            self._emitir("log", nivel="warn", mensaje=f"Se recibió HTML en lugar de un archivo descargable: {url}")
-            return False, None, "La respuesta es HTML y no un archivo descargable (¿sesión expirada?)"
-
-        cl_header = response.headers.get("Content-Length") if hasattr(response, "headers") else None
-        total_bytes = int(cl_header) if isinstance(cl_header, (str, int)) and str(cl_header).isdigit() else None
-        formatted_total = format_bytes(total_bytes) if total_bytes else "desconocido"
-
-        if max_bytes is not None and total_bytes is not None and total_bytes > max_bytes:
-            if hasattr(response, "close"):
-                response.close()
-            self._emitir("log", nivel="warn", mensaje=f"Descarga omitida por tamaño excesivo ({format_bytes(total_bytes)} > {format_bytes(max_bytes)}): {url}")
-            return False, None, f"El archivo excede el tamaño máximo permitido ({format_bytes(max_bytes)})"
-
-        # Anti-Duplicados
-        if target_path.exists() and not self.config.overwrite_existing:
-            local_size = target_path.stat().st_size
-            if (total_bytes and local_size == total_bytes) or (not total_bytes and local_size > 0):
-                self._emitir("descarga_omitida", archivo=filename, tamano=format_bytes(local_size))
-                if hasattr(response, "close"):
-                    response.close()
-                if metadata_out is not None:
-                    metadata_out.update({
-                        "url": url,
-                        "size": local_size,
-                        "sha256": sha256_file(target_path),
-                    })
-                return True, target_path, "Omitido por existencia previa"
-
+    def _stream_to_disk(
+        self,
+        *,
+        response,
+        url: str,
+        safe_url: str,
+        filename: str,
+        target_path: Path,
+        temp_path: Path,
+        source_info: str,
+        total_bytes: Optional[int],
+        formatted_total: str,
+        max_bytes: Optional[int],
+        metadata_out: Optional[dict],
+        progress_callback,
+    ) -> Tuple[bool, Optional[Path], str]:
         chunk_size = self.config.chunk_size
         downloaded_bytes = 0
         hasher = hashlib.sha256() if metadata_out is not None else None
-
         info_tag = f" [{source_info}]" if source_info else ""
         self._emitir("descarga_iniciada", archivo=filename, info=info_tag, total=formatted_total)
 
         try:
-            with open(temp_path, "wb") as f:
-                if hasattr(response, "iter_bytes"):
-                    iterator = response.iter_bytes(chunk_size=chunk_size)
-                elif hasattr(response, "iter_content"):
-                    iterator = response.iter_content(chunk_size=chunk_size)
-                else:
-                    iterator = [response.content]
+            with open(temp_path, "wb") as handle:
+                for chunk in response.iter_bytes(chunk_size=chunk_size):
+                    if not chunk:
+                        continue
+                    downloaded_bytes += len(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    if max_bytes is not None and downloaded_bytes > max_bytes:
+                        raise _DownloadSizeExceeded(
+                            f"El archivo excede el tamaño máximo permitido ({format_bytes(max_bytes)})"
+                        )
+                    handle.write(chunk)
+                    if progress_callback:
+                        progress_callback(len(chunk))
 
-                for chunk in iterator:
-                    if chunk:
-                        downloaded_bytes += len(chunk)
-                        if hasher is not None:
-                            hasher.update(chunk)
-                        if max_bytes is not None and downloaded_bytes > max_bytes:
-                            raise _DownloadSizeExceeded(f"El archivo excede el tamaño máximo permitido ({format_bytes(max_bytes)})")
-                        f.write(chunk)
-                        if progress_callback:
-                            progress_callback(len(chunk))
-
-            if total_bytes is not None and not response.headers.get("Content-Encoding") and downloaded_bytes != total_bytes:
-                raise _DownloadIncomplete(f"Descarga incompleta: {format_bytes(downloaded_bytes)} de {format_bytes(total_bytes)}")
+            if (
+                total_bytes is not None
+                and not response.headers.get("Content-Encoding")
+                and downloaded_bytes != total_bytes
+            ):
+                raise _DownloadIncomplete(
+                    f"Descarga incompleta: {format_bytes(downloaded_bytes)} de {format_bytes(total_bytes)}"
+                )
 
             if temp_path.exists():
-                if target_path.exists():
-                    target_path.unlink()
-                temp_path.rename(target_path)
+                os.replace(temp_path, target_path)
 
             self._emitir("descarga_completada", archivo=filename, tamano=format_bytes(downloaded_bytes))
             if metadata_out is not None:
@@ -257,49 +285,32 @@ class Downloader:
                     "sha256": hasher.hexdigest() if hasher is not None else "",
                 })
             return True, target_path, "Descargado correctamente"
-
         except (_DownloadSizeExceeded, _DownloadIncomplete) as e:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except Exception:
-                    pass
-            self._emitir("descarga_fallida", archivo=filename, url=url, error=str(e), mensaje=f"Fallo en descarga: {e}: {url}")
+            self._unlink_quietly(temp_path)
+            self._emitir(
+                "descarga_fallida",
+                archivo=filename,
+                url=safe_url,
+                error=str(e),
+                mensaje=f"Fallo en descarga: {e}: {safe_url}",
+            )
             return False, None, str(e)
         except Exception as e:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except Exception:
-                    pass
-            self._emitir("descarga_fallida", archivo=filename, url=url, error=f"Error de escritura: {e}", mensaje=f"Error al escribir {filename}: {e}")
-            return False, None, f"Error de escritura: {e}"
-        finally:
-            if hasattr(response, "close"):
-                response.close()
+            self._unlink_quietly(temp_path)
+            safe_error = redact_sensitive(str(e))
+            self._emitir(
+                "descarga_fallida",
+                archivo=filename,
+                url=safe_url,
+                error=f"Error de escritura: {safe_error}",
+                mensaje=f"Error al escribir {filename}: {safe_error}",
+            )
+            return False, None, f"Error de escritura: {safe_error}"
 
-    async def adownload_file(
-        self,
-        url: str,
-        dest_dir: Path,
-        fallback_name: Optional[str] = None,
-        source_info: str = "",
-        filename_suffix: Optional[str] = None,
-        allowed_content_prefix: Optional[str] = None,
-        max_bytes: Optional[int] = None,
-        metadata_out: Optional[dict] = None,
-        progress_callback=None,
-    ) -> Tuple[bool, Optional[Path], str]:
-        """Descarga asíncrona para TaskGroup en streaming."""
-        # Se reutiliza la lógica descargando en un hilo seguro o con aget
-        return self.download_file(
-            url,
-            dest_dir,
-            fallback_name=fallback_name,
-            source_info=source_info,
-            filename_suffix=filename_suffix,
-            allowed_content_prefix=allowed_content_prefix,
-            max_bytes=max_bytes,
-            metadata_out=metadata_out,
-            progress_callback=progress_callback,
-        )
+    @staticmethod
+    def _unlink_quietly(path: Path) -> None:
+        if path.exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass

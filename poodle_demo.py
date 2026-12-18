@@ -1,48 +1,38 @@
 #!/usr/bin/env python3
 """
-Demostración visual de Scrapoodle Pet para la terminal.
-Muestra el banner de bienvenida con la mascota Poodle, la tabla de cursos
-completa con scroll 100% nativo y los distintos estados de ánimo (moods).
+Demostración visual de la mascota Poodle de Scrapoodle en la terminal.
+Muestra el banner animado, la tabla de cursos con scroll nativo y los distintos moods.
 
 Uso:
     python poodle_demo.py
 """
 
-import sys
 import time
 
-# Configurar UTF-8 nativo en terminales Windows
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        if hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 from rich.table import Table
+
+from moodle_scraper.config import DEFAULT_BASE_URL
 from moodle_scraper.poodle import PoodleUI
-from moodle_scraper.utils import Logger, _safe_print, Colors, console, _log_lock
+from moodle_scraper.utils import Logger, _log_lock, configure_utf8_console, console
 
 
 def run_demo():
+    configure_utf8_console()
     print("Iniciando demostración de Scrapoodle CLI...")
     PoodleUI.start(
         status="Demostración interactiva",
-        user_info="Estudiante ITU (Demo)",
-        base_url="https://moodle.itu.uncuyo.edu.ar/"
+        user_info="Estudiante (Demo)",
+        base_url=DEFAULT_BASE_URL,
     )
 
     try:
         time.sleep(0.8)
-        Logger.set_pet_status("Buscando cursos matriculados...", mood="idle")
-        Logger.info("Autenticando usuario...")
+        PoodleUI.set_status("Buscando cursos matriculados...", mood="idle")
+        Logger.info("Autenticando en Moodle...")
         time.sleep(0.8)
-        Logger.success("Sesión validada con éxito en Moodle ITU.")
+        Logger.success("Sesión validada con éxito.")
         time.sleep(0.6)
 
-        # Simular 28 cursos como en el caso real reportado por el usuario
         cursos = [
             (1, "Álgebra y Estadística - Junin_DS", "101"),
             (2, "Arquitectura de Hardware Computacional - Junin_DS", "102"),
@@ -71,11 +61,11 @@ def run_demo():
             (25, "Redes Neuronales y Deep Learning", "125"),
             (26, "Seminario de Tecnologías Emergentes", "126"),
             (27, "Taller de Práctica Profesionalizante II", "127"),
-            (28, "Trabajo Final de Grado ITU UNCUYO", "128"),
+            (28, "Trabajo Final de Grado", "128"),
         ]
 
         table = Table(
-            title="[bold cyan]Cursos Disponibles en su Cuenta (ITU UNCUYO)[/bold cyan]",
+            title="[bold cyan]Cursos Disponibles (Demo)[/bold cyan]",
             title_justify="left",
             border_style="cyan dim",
             header_style="bold cyan",
@@ -103,32 +93,35 @@ def run_demo():
 
         time.sleep(1.0)
 
-        # Simular descarga de 2 cursos demostrando los estados del poodle
         cursos_descarga = cursos[:2]
-        for idx, (c_idx, c_name, cid) in enumerate(cursos_descarga, 1):
+        for idx, (_, c_name, _) in enumerate(cursos_descarga, 1):
             Logger.course_header(c_name, idx, len(cursos_descarga))
             for seccion in ["Módulo 1 - Fundamentos", "Módulo 2 - Casos Prácticos"]:
                 Logger.section(seccion)
                 for f in range(1, 3):
-                    Logger.set_pet_status(f"Descargando archivo {f}...", mood="working")
-                    _safe_print(f"    ⬇ Descargando apunte_{f}.pdf (1.4 MB)... {Colors.GREEN}OK{Colors.RESET}")
+                    PoodleUI.set_status(f"Trayendo archivo {f}...", mood="working")
+                    with _log_lock:
+                        console.print(f"    ⬇ Descargando apunte_{f}.pdf (1.4 MB)... [green]OK[/green]")
                     time.sleep(0.15)
-                Logger.set_pet_status(f"Extrayendo teoría a Markdown...", mood="reading")
+                PoodleUI.set_status("Notas pasadas a Markdown...", mood="reading")
                 Logger.text_saved(f"resumen_{seccion.lower().replace(' ', '_')}.md")
                 time.sleep(0.2)
 
-        Logger.set_pet_status("¡Descarga completada con éxito! 🐾", mood="happy")
+        PoodleUI.set_status("¡Apuntes listos! 🐾", mood="happy")
         Logger.header("RESUMEN DE DESCARGA")
-        _safe_print(f"{Colors.BOLD}{Colors.GREEN}✔ Cursos procesados: 2{Colors.RESET}")
-        _safe_print(f"{Colors.BOLD}{Colors.CYAN}✔ Archivos nuevos descargados: 4{Colors.RESET}")
-        _safe_print(f"{Colors.BOLD}{Colors.MAGENTA}✔ Teoría extraída a Markdown: 4 páginas{Colors.RESET}")
-        _safe_print(f"{Colors.BOLD}{Colors.WHITE}⏱ Tiempo total simulado: 2.1s{Colors.RESET}\n")
+        with _log_lock:
+            console.print("[bold green]✔ Cursos procesados: 2[/bold green]")
+            console.print("[bold cyan]✔ Archivos nuevos descargados: 4[/bold cyan]")
+            console.print("[bold magenta]✔ Teoría extraída a Markdown: 4 páginas[/bold magenta]")
+            console.print("[bold white]⏱ Tiempo total simulado: 2.1s[/bold white]")
+            console.print(f"  {PoodleUI.get_badge()}\n")
 
     except KeyboardInterrupt:
-        _safe_print(f"\n{Colors.YELLOW}Demo interrumpido.{Colors.RESET}")
+        with _log_lock:
+            console.print("\n[yellow]Demo interrumpido.[/yellow]")
     finally:
         PoodleUI.stop()
-        print(f"{Colors.GREEN}✔ Terminal en estado normal (scrollback activo).{Colors.RESET}")
+        console.print("[green]✔ Terminal en estado normal (scrollback activo).[/green]")
 
 
 if __name__ == "__main__":

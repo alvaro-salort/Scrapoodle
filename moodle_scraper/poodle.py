@@ -14,29 +14,21 @@ regions (DECSTBM) ni alternate screen, así el scrollback queda intacto.
 
 import atexit
 import os
-import sys
-import threading
 import time
 from typing import Dict, List, Optional
 
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        if hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 from rich import box
-from rich.console import Console, Group
+from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
 from rich.style import Style
 from rich.table import Table
 from rich.text import Text
 
-ui_lock = threading.Lock()
+from moodle_scraper import __version__
+from moodle_scraper.config import DEFAULT_BASE_URL
+from moodle_scraper.utils import ui_lock
+
 _console = Console(legacy_windows=False, highlight=False, soft_wrap=True)
 
 # ---------------------------------------------------------------------------
@@ -179,17 +171,17 @@ class PoodleUI:
 
     _active: bool = False
     _disabled: bool = False
-    _status: str = "Listo para raspar"
+    _status: str = "Listo para traer tus apuntes"
     _mood: str = "idle"
     _banner_rendered: bool = False
-    _user_info: str = "ITU UNCUYO"
-    _base_url: str = "https://moodle.itu.uncuyo.edu.ar/"
+    _user_info: str = "Sesión Moodle"
+    _base_url: str = DEFAULT_BASE_URL
 
     @classmethod
     def start(
         cls,
         disabled: bool = False,
-        status: str = "Listo para raspar",
+        status: str = "Listo para traer tus apuntes",
         user_info: Optional[str] = None,
         base_url: Optional[str] = None,
     ) -> None:
@@ -221,7 +213,7 @@ class PoodleUI:
             cls._mood = mood
             return
         st = status.lower()
-        if any(w in st for w in ("descargando", "bajando", "obteniendo", "download")):
+        if any(w in st for w in ("descargando", "bajando", "obteniendo", "download")) or st.startswith("trayendo") or " trayendo " in st:
             cls._mood = "working"
         elif any(w in st for w in ("teoría", "teoria", "markdown", "resumen", "leyendo", "extray")):
             cls._mood = "reading"
@@ -263,8 +255,8 @@ class PoodleUI:
     def _build_banner(cls, sprite: Text, status: str, user_info: str, base_url: str) -> Panel:
         info = Text(no_wrap=True, overflow="ellipsis")
         info.append("Scrapoodle", style="bold")
-        info.append(" v2.0\n", style="dim")
-        info.append("Moodle Scraper · ITU UNCUYO\n\n", style="dim")
+        info.append(f" v{__version__}\n", style="dim")
+        info.append("Apuntes y materiales de Moodle\n\n", style="dim")
         info.append("● ", style="green")
         info.append(f"{status}\n", style="bold")
         info.append(f"{user_info}\n", style="dim")

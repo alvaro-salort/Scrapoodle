@@ -83,7 +83,7 @@ def test_poodle_set_status_auto_mood_deduction():
     PoodleUI.set_status("Esperando selección del usuario...")
     assert PoodleUI.get_mood() == "sleeping"
 
-    PoodleUI.set_status("Listo para raspar")
+    PoodleUI.set_status("Listo para traer tus apuntes")
     assert PoodleUI.get_mood() == "idle"
 
 

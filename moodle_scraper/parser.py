@@ -3,12 +3,11 @@ Parser de alto rendimiento para Moodle 4.x: Extracción de cursos, secciones, ac
 Utiliza selectolax (motor Lexbor en C) para parseo DOM ultrarrápido (30x-40x más veloz que BeautifulSoup).
 """
 
-import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
-from urllib.parse import urljoin, parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse
 
 from selectolax.lexbor import LexborHTMLParser
 
@@ -821,17 +820,7 @@ class MoodleParser:
         return None
 
     @staticmethod
-    def _parse_activity_element(elem, base_url: str, section_name: str) -> Optional[CourseModule]:
-        """Compatibilidad con BeautifulSoup tags y selectolax nodes."""
-        html_str = str(elem)
-        tree = LexborHTMLParser(html_str)
-        node = tree.css_first("li.activity, div.activity") or (tree.body.child if tree.body else None)
-        if node:
-            return MoodleParser._parse_activity_node(node, base_url, section_name)
-        return None
-
-    @staticmethod
-    def parse_page_content_html(html: str) -> Dict[str, str]:
+    def parse_page_content(html: str) -> Dict[str, str]:
         """Extrae el contenido de una página teórica (/mod/page/view.php)."""
         tree = LexborHTMLParser(html)
         title = ""
@@ -853,21 +842,6 @@ class MoodleParser:
             return {
                 "title": title,
                 "html": box.html or "",
-                "text": box.text(separator="\n", strip=True) or ""
+                "text": box.text(separator="\n", strip=True) or "",
             }
         return {"title": title, "html": "", "text": ""}
-
-    @staticmethod
-    def parse_page_content(html: str) -> Dict[str, str]:
-        """Alias compatible de parse_page_content_html."""
-        return MoodleParser.parse_page_content_html(html)
-
-    @staticmethod
-    def clean_html_to_text(html: str) -> str:
-        """Convierte fragmentos HTML a texto limpio removiendo etiquetas y scripts."""
-        if not html:
-            return ""
-        tree = LexborHTMLParser(html)
-        for tag in tree.css("script, style, noscript, svg, head"):
-            tag.decompose()
-        return tree.text(separator=" ", strip=True)

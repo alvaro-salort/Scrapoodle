@@ -3,7 +3,7 @@ Pruebas unitarias para el parser de Moodle 4.x (HTML, AJAX, cursos, secciones y 
 """
 
 from pathlib import Path
-from bs4 import BeautifulSoup
+from selectolax.lexbor import LexborHTMLParser
 from moodle_scraper.parser import MoodleParser, Course, CourseSection, CourseModule
 
 
@@ -281,9 +281,9 @@ def test_parse_assign_activity():
     </li>
     """
     base_url = "https://aulas.itu.uncu.edu.ar/itu/"
-    soup = BeautifulSoup(html, "html.parser")
-    act_elem = soup.find("li", class_="activity")
-    mod = MoodleParser._parse_activity_element(act_elem, base_url, "Clase 2")
+    tree = LexborHTMLParser(html)
+    act_node = tree.css_first("li.activity")
+    mod = MoodleParser._parse_activity_node(act_node, base_url, "Clase 2")
 
     assert mod is not None
     assert mod.mod_type == "assign"

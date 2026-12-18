@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-Scrapoodle: Scraper automatizado de Moodle 4.x (ITU UNCUYO).
-Descarga recursos, documentos y extrae teoría a Markdown con mascota interactiva.
+Scrapoodle: descargador automatizado de cursos para Moodle 4.x.
+Descarga recursos, documentos e imágenes y convierte la teoría a Markdown.
 
 Uso:
-    python main.py                     # Modo interactivo con mascota Poodle
+    python main.py                     # Login interactivo y menú con mascota Poodle
     python main.py --all               # Descargar todos los cursos automáticamente
     python main.py --course-id 1234    # Descargar un curso específico por ID
     python main.py --filter "Algebra"  # Filtrar cursos por nombre
-    python main.py --no-pet            # Ejecutar en modo CLI clásico sin animación
+    python main.py --base-url URL      # Usar el Moodle de otra facultad
+    python main.py --no-pet            # Desactivar la mascota Poodle
     python main.py --reporte-json      # Guardar eventos en downloads/reporte_eventos.json
 """
 
@@ -16,83 +17,74 @@ import argparse
 import sys
 from pathlib import Path
 
-# Configurar UTF-8 nativo en terminales Windows
-if sys.platform == "win32":
-    try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        if hasattr(sys.stderr, "reconfigure"):
-            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
+from moodle_scraper.cli import MoodleCLI
 from moodle_scraper.config import (
+    DEFAULT_BASE_URL,
     load_config,
     prompt_for_base_url,
     prompt_for_credentials,
 )
-from moodle_scraper.cli import MoodleCLI
 from moodle_scraper.integrity import check_directory, write_report
 from moodle_scraper.manifest import verify_directory
 from moodle_scraper.poodle import PoodleUI
-from moodle_scraper.utils import Logger
+from moodle_scraper.utils import Logger, configure_utf8_console, redact_sensitive
 
 
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="scrapoodle",
-        description="Scrapoodle: Scraper automatizado de Moodle 4.x (ITU UNCUYO) con extracción de teoría a Markdown.",
-        formatter_class=argparse.RawDescriptionHelpFormatter
+        description="Scrapoodle: descargador automatizado de cursos Moodle 4.x con extracción de teoría a Markdown.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
 
     parser.add_argument(
         "-a", "--all",
         action="store_true",
-        help="Descargar automáticamente todos los cursos matriculados sin preguntar"
+        help="Descargar automáticamente todos los cursos matriculados sin preguntar",
     )
     parser.add_argument(
         "-c", "--course-id",
         type=str,
-        help="ID numérico de un curso específico de Moodle para descargar"
+        help="ID numérico de un curso específico de Moodle para descargar",
     )
     parser.add_argument(
         "-f", "--filter",
         type=str,
-        help="Texto para filtrar cursos por nombre (ej: 'Algebra', 'Hardware')"
+        help="Texto para filtrar cursos por nombre (ej: 'Algebra', 'Hardware')",
+    )
+    parser.add_argument(
+        "--base-url",
+        type=str,
+        default=None,
+        help=f"URL base del campus Moodle (por defecto en prompt: {DEFAULT_BASE_URL})",
     )
     parser.add_argument(
         "-d", "--download-dir",
         type=str,
-        help="Ruta personalizada para la carpeta de descargas (sobreescribe .env)"
+        help="Ruta personalizada para la carpeta de descargas (sobreescribe .env)",
     )
     parser.add_argument(
         "--env",
         type=str,
         default=None,
-        help="Ruta a un archivo .env específico"
-    )
-    parser.add_argument(
-        "--conf",
-        type=str,
-        default=None,
-        help="Ruta a un archivo de configuración .conf / .ini"
+        help="Ruta a un archivo .env opcional",
     )
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Sobreescribir archivos locales aunque ya existan"
+        help="Sobreescribir archivos locales aunque ya existan",
     )
     parser.add_argument(
         "-w", "--workers",
         type=int,
         default=None,
-        help="Número de descargas simultáneas en paralelo (por defecto: 3)"
+        help="Número de descargas simultáneas en paralelo (por defecto: 3)",
     )
     parser.add_argument(
         "--delay",
         type=float,
         default=None,
-        help="Retardo en segundos entre solicitudes HTTP para proteger el servidor (ej: 0.2)"
+        help="Retardo en segundos entre solicitudes HTTP para proteger el servidor (ej: 0.2)",
     )
     parser.add_argument(
         "--cookie",
@@ -100,28 +92,28 @@ def parse_arguments() -> argparse.Namespace:
         default=None,
         help=(
             "Cookie de sesión 'MoodleSession' para login directo. "
-            "Preferí MOODLE_SESSION_COOKIE o el prompt interactivo; "
+            "Preferí MOODLE_SESSION_COOKIE o el prompt interactivo oculto; "
             "usá '-' para leerla por stdin sin dejarla en el historial."
-        )
+        ),
     )
     parser.add_argument(
         "--no-pet",
         action="store_true",
-        help="Desactiva la mascota Poodle y el split scrolling en la terminal"
+        help="Desactiva la mascota Poodle en la terminal",
     )
     parser.add_argument(
         "--check-links",
         type=str,
         metavar="DIR",
         default=None,
-        help="Verifica los enlaces locales de un directorio de descargas y sale (no requiere login)"
+        help="Verifica los enlaces locales de un directorio de descargas y sale (no requiere login)",
     )
     parser.add_argument(
         "--verify",
         type=str,
         metavar="DIR",
         default=None,
-        help="Verifica tamaño y SHA-256 de los archivos registrados en los manifest.json (no requiere login)"
+        help="Verifica tamaño y SHA-256 de los archivos registrados en los manifest.json (no requiere login)",
     )
     parser.add_argument(
         "--reporte-json",
@@ -129,7 +121,7 @@ def parse_arguments() -> argparse.Namespace:
         const=True,
         default=None,
         metavar="RUTA",
-        help="Guarda los eventos del scraper en JSON Lines (por defecto downloads/reporte_eventos.json)"
+        help="Guarda los eventos del scraper en JSON Lines (por defecto downloads/reporte_eventos.json)",
     )
 
     return parser.parse_args()
@@ -193,17 +185,24 @@ def _run_manifest_verify(root: Path) -> int:
 
 
 def main() -> int:
+    configure_utf8_console()
     args = parse_arguments()
 
     if args.check_links:
         return _run_link_check(Path(args.check_links))
     if args.verify:
         return _run_manifest_verify(Path(args.verify))
-    
-    # Cargar configuración desde .env / .conf
-    config = load_config(env_path=args.env, conf_path=args.conf)
-    
-    # Sobreescribir con flags de línea de comando si se pasaron
+
+    try:
+        config = load_config(env_path=args.env)
+    except ValueError as exc:
+        Logger.error(f"Error en la configuración: {exc}")
+        return 1
+
+    if args.base_url:
+        config.base_url = args.base_url.strip()
+        if config.base_url and not config.base_url.endswith("/"):
+            config.base_url += "/"
     if args.download_dir:
         config.download_dir = Path(args.download_dir).resolve()
     if args.overwrite:
@@ -214,21 +213,19 @@ def main() -> int:
         config.request_delay = args.delay
     if args.cookie is not None:
         if args.cookie == "-":
-            config.session_cookie = sys.stdin.readline().strip()
+            config.session_cookie = sys.stdin.readline().strip() or None
         else:
             config.session_cookie = args.cookie
             Logger.warn(
                 "La cookie pasada por --cookie queda visible en el historial del shell. "
-                "Usá --cookie - o MOODLE_SESSION_COOKIE."
+                "Usá --cookie -, MOODLE_SESSION_COOKIE o el prompt interactivo oculto."
             )
 
-    # Iniciar la interfaz con la mascota Poodle en la terminal
-    user_disp = config.user or "Sesión Moodle"
     PoodleUI.start(
         disabled=args.no_pet,
-        status="Listo para raspar",
-        user_info=user_disp,
-        base_url=config.base_url,
+        status="Listo para traer tus apuntes",
+        user_info="Sesión Moodle" if not config.user else "Cuenta configurada",
+        base_url=config.base_url or DEFAULT_BASE_URL,
     )
 
     try:
@@ -238,12 +235,12 @@ def main() -> int:
         return cli.run(args)
     except KeyboardInterrupt:
         print("\n")
-        Logger.set_pet_status("Operación interrumpida")
+        PoodleUI.set_status("Paseo interrumpido")
         Logger.warn("Proceso interrumpido por el usuario (Ctrl+C).")
         return 130
     except Exception as e:
-        Logger.set_pet_status("Error crítico")
-        Logger.error(f"Error crítico en la ejecución: {e}")
+        PoodleUI.set_status("Error crítico")
+        Logger.error(f"Error crítico en la ejecución: {redact_sensitive(str(e))}")
         return 1
     finally:
         PoodleUI.stop()
